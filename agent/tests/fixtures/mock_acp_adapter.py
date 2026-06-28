@@ -30,6 +30,8 @@ Flags:
   * ``--corrupt``: emit one non-JSON line on stdout right after ``session/prompt``
     is received (before the chunks) to exercise the client's wire-corruption
     tolerance.
+  * ``--bigline N``: emit one oversized (N-char) line right after
+    ``session/prompt`` to exercise the client's bounded-line / resync handling.
 
 All diagnostics go to stderr; stdout is protocol only.
 """
@@ -53,6 +55,9 @@ BILLING_ENV_VARS = [
     "CLAUDE_CODE_USE_BEDROCK",
     "AWS_BEARER_TOKEN_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
 ]
 
 SESSION_ID = "mock-session-1"
@@ -63,9 +68,10 @@ def _log(msg: str) -> None:
 
 
 class MockAgent:
-    def __init__(self, mode: str, corrupt: bool):
+    def __init__(self, mode: str, corrupt: bool, bigline: int = 0):
         self.mode = mode
         self.corrupt = corrupt
+        self.bigline = bigline
         self._out = sys.stdout
         # Deferred state for the in-flight prompt turn.
         self._prompt_id = None
@@ -148,6 +154,9 @@ class MockAgent:
         if self.corrupt:
             # Non-JSON noise on the protocol stream (simulates SSH/MOTD banner).
             self._write_raw("this is not json -- banner noise")
+        if self.bigline > 0:
+            # Oversized line with no early newline -> exercises bounded-read.
+            self._write_raw("x" * self.bigline)
 
         self._session_update(
             {
@@ -243,8 +252,9 @@ def main() -> int:
         default="permission",
     )
     ap.add_argument("--corrupt", action="store_true")
+    ap.add_argument("--bigline", type=int, default=0)
     args = ap.parse_args()
-    return MockAgent(mode=args.mode, corrupt=args.corrupt).run()
+    return MockAgent(mode=args.mode, corrupt=args.corrupt, bigline=args.bigline).run()
 
 
 if __name__ == "__main__":

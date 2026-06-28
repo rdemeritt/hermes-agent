@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -21,25 +22,33 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from agent.acp_client import (  # noqa: E402
     API_KEY_ENV_VARS,
+    BILLING_SENSITIVE_ENV_VARS,
     GATEWAY_BILLING_ENV_VARS,
     ACPClient,
     approve_all,
     build_child_env,
+    build_remote_command,
     deny_all,
 )
 
-MOCK_ADAPTER = str(Path(__file__).resolve().parent / "fixtures" / "mock_acp_adapter.py")
+_FIX = Path(__file__).resolve().parent / "fixtures"
+MOCK_ADAPTER = str(_FIX / "mock_acp_adapter.py")
+FAKE_SSH = str(_FIX / "fake_ssh.py")
 
 
-def _spawn_cmd(mode: str = "permission", corrupt: bool = False) -> list[str]:
+def _spawn_cmd(
+    mode: str = "permission", corrupt: bool = False, bigline: int = 0
+) -> list[str]:
     cmd = [sys.executable, MOCK_ADAPTER, "--mode", mode]
     if corrupt:
         cmd.append("--corrupt")
+    if bigline:
+        cmd += ["--bigline", str(bigline)]
     return cmd
 
 
-def _make_client(mode="permission", corrupt=False, **kwargs) -> ACPClient:
-    return ACPClient(_spawn_cmd(mode, corrupt), **kwargs)
+def _make_client(mode="permission", corrupt=False, bigline=0, **kwargs) -> ACPClient:
+    return ACPClient(_spawn_cmd(mode, corrupt, bigline), **kwargs)
 
 
 # ---- handshake + structured updates ----------------------------------------
@@ -240,6 +249,142 @@ def test_fs_request_declined_method_not_found():
     )
     assert sent[-1]["error"]["code"] == -32601
     assert sent[-1]["id"] == 99
+
+
+# ---- F1: remote-side env scrub via build_remote_command ---------------------
+def _remote_cmd_via_fake_ssh(allow_api_key: bool) -> list[str]:
+    cmd = build_remote_command(
+        "dummyhost",
+        _spawn_cmd("env"),
+        allow_api_key=allow_api_key,
+    )
+    assert cmd[0] == "ssh"
+    # Swap the real ``ssh`` for the local stand-in that actually execs the
+    # remote command string (so the embedded ``env -u ...`` really runs).
+    return [sys.executable, FAKE_SSH] + cmd[1:]
+
+
+def _remote_env_echo(allow_api_key: bool) -> dict:
+    base = dict(os.environ)
+    base["ANTHROPIC_API_KEY"] = "sk-remote-secret"
+    base["CLAUDE_CODE_USE_BEDROCK"] = "1"
+    base["ANTHROPIC_BASE_URL"] = "https://gateway.example"
+    # allow_api_key=True on the CLIENT keeps the key in the LOCAL env so we are
+    # proving the REMOTE ``env -u`` is what scrubs it, not the local builder.
+    client = ACPClient(
+        _remote_cmd_via_fake_ssh(allow_api_key),
+        env_base=base,
+        allow_api_key=True,
+    )
+    try:
+        init = client.initialize()
+    finally:
+        client.close()
+    return init["_envEcho"]
+
+
+def test_build_remote_command_emits_env_unset_prefix():
+    cmd = build_remote_command("hammer", ["npx", "-y", "adapter@1"])
+    assert cmd[:5] == ["ssh", "-T", "-o", "LogLevel=ERROR", "hammer"]
+    remote = cmd[-1]
+    for var in BILLING_SENSITIVE_ENV_VARS:
+        assert f"-u {var}" in remote
+    assert remote.endswith("npx -y adapter@1")
+    # allow_api_key keeps the API-key vars but still strips gateway/base-url vars
+    remote_allow = build_remote_command(
+        "hammer", ["npx", "adapter"], allow_api_key=True
+    )[-1]
+    assert "-u ANTHROPIC_API_KEY" not in remote_allow
+    assert "-u CLAUDE_CODE_USE_BEDROCK" in remote_allow
+    assert "-u ANTHROPIC_BASE_URL" in remote_allow
+
+
+def test_remote_scrub_removes_key_even_when_present_in_parent():
+    echo = _remote_env_echo(allow_api_key=False)
+    assert echo["ANTHROPIC_API_KEY"] is None
+    assert echo["CLAUDE_CODE_USE_BEDROCK"] is None
+    assert echo["ANTHROPIC_BASE_URL"] is None
+
+
+def test_remote_scrub_keeps_key_when_allowed():
+    echo = _remote_env_echo(allow_api_key=True)
+    assert echo["ANTHROPIC_API_KEY"] == "sk-remote-secret"
+    # gateway/base-url vars are stripped remotely regardless
+    assert echo["CLAUDE_CODE_USE_BEDROCK"] is None
+    assert echo["ANTHROPIC_BASE_URL"] is None
+
+
+# ---- F3: slow permission handler fails closed and never stalls the reader ----
+def test_slow_permission_handler_times_out_cancelled():
+    updates: list[dict] = []
+
+    def slow_handler(tool_call, options):
+        time.sleep(5.0)  # far longer than the bounded permission_timeout
+        return "allow-once"
+
+    start = time.monotonic()
+    client = _make_client(
+        on_update=updates.append,
+        permission_handler=slow_handler,
+        permission_timeout=0.3,
+    )
+    try:
+        client.initialize()
+        client.new_session(cwd="/tmp/work")
+        result = client.prompt("write a file")
+    finally:
+        client.close()
+    elapsed = time.monotonic() - start
+
+    assert result["permissionOutcome"]["outcome"] == "cancelled"
+    assert result["toolExecuted"] is False
+    # the reader kept streaming updates (chunk + tool_call arrived) AND the turn
+    # resolved on the timeout, not after the 5s handler sleep
+    assert any(u.get("sessionUpdate") == "tool_call" for u in updates)
+    assert elapsed < 4.0
+
+
+# ---- F4: invalid optionId is rejected ---------------------------------------
+def test_offlist_option_id_resolves_cancelled():
+    client = _make_client(permission_handler=lambda t, o: "not-a-real-option")
+    try:
+        client.initialize()
+        client.new_session(cwd="/tmp/work")
+        result = client.prompt("write a file")
+    finally:
+        client.close()
+    assert result["permissionOutcome"]["outcome"] == "cancelled"
+    assert result["toolExecuted"] is False
+
+
+def test_nonstr_option_id_resolves_cancelled():
+    client = _make_client(permission_handler=lambda t, o: 123)  # type: ignore[return-value]
+    try:
+        client.initialize()
+        client.new_session(cwd="/tmp/work")
+        result = client.prompt("write a file")
+    finally:
+        client.close()
+    assert result["permissionOutcome"]["outcome"] == "cancelled"
+
+
+# ---- F5: oversized stdout line is bounded + resynced ------------------------
+def test_oversized_line_is_bounded_and_resynced():
+    client = _make_client(
+        bigline=5000,
+        permission_handler=approve_all,
+        max_line_bytes=1000,
+    )
+    try:
+        client.initialize()
+        client.new_session(cwd="/tmp/work")
+        result = client.prompt("write a file")
+    finally:
+        client.close()
+    # the 5000-char line was discarded (counted) but the turn still completed
+    assert client.wire_corruption_count >= 1
+    assert result.get("stopReason") == "end_turn"
+    assert result.get("toolExecuted") is True
 
 
 if __name__ == "__main__":
