@@ -95,6 +95,37 @@ def test_missing_command_and_host_is_an_error():
         _build_spawn_command(_agent(acp_host=None, acp_command=None))
 
 
+def test_option_shaped_host_is_refused():
+    # F1: an ssh-option-shaped host (e.g. -oProxyCommand=…) is an
+    # argument-injection / local-exec vector — refuse it.
+    agent = _agent(
+        acp_host="-oProxyCommand=touch /tmp/pwned",
+        acp_command=None,
+        acp_adapter_version="0.52.0",
+    )
+    with pytest.raises(RuntimeError, match="must not start with '-'"):
+        _build_spawn_command(agent)
+
+
+def test_remote_command_has_double_dash_before_host():
+    # F1 backstop: build_remote_command terminates ssh options with "--" so a
+    # "-"-leading host can never be parsed by ssh as an option.
+    cmd = build_remote_command("hammer", ["npx", "adapter"])
+    assert "--" in cmd
+    assert cmd.index("--") < cmd.index("hammer")
+    assert cmd[cmd.index("--") + 1] == "hammer"
+
+
+def test_wrapped_ssh_local_command_is_refused():
+    # F3: a wrapped ssh (env ssh …) in the local adapter argv would bypass the
+    # remote scrub — refuse it too, not just a bare acp_command="ssh".
+    agent = _agent(
+        acp_host=None, acp_command="env", acp_args=["ssh", "hammer", "npx", "x"]
+    )
+    with pytest.raises(RuntimeError, match="ssh"):
+        _build_spawn_command(agent)
+
+
 def test_looks_like_ssh_helper():
     assert _looks_like_ssh("ssh")
     assert _looks_like_ssh("/usr/bin/ssh")

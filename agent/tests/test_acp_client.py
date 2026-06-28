@@ -285,7 +285,8 @@ def _remote_env_echo(allow_api_key: bool) -> dict:
 
 def test_build_remote_command_emits_env_unset_prefix():
     cmd = build_remote_command("hammer", ["npx", "-y", "adapter@1"])
-    assert cmd[:5] == ["ssh", "-T", "-o", "LogLevel=ERROR", "hammer"]
+    # "--" terminates ssh options before the destination (F1).
+    assert cmd[:6] == ["ssh", "-T", "-o", "LogLevel=ERROR", "--", "hammer"]
     remote = cmd[-1]
     for var in BILLING_SENSITIVE_ENV_VARS:
         assert f"-u {var}" in remote

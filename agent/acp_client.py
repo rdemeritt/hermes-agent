@@ -235,7 +235,11 @@ def build_remote_command(
     cmd: list[str] = ["ssh", "-T", "-o", "LogLevel=ERROR"]
     if ssh_opts:
         cmd += list(ssh_opts)
-    cmd += [host, remote_cmd]
+    # F1: terminate ssh option parsing with "--" before the destination so a
+    # config-set host beginning with "-" (e.g. "-oProxyCommand=…") can NOT be
+    # parsed by ssh as an option → local command execution. (_build_spawn_command
+    # also rejects a "-"-leading acp_host; this is defense in depth.)
+    cmd += ["--", host, remote_cmd]
     return cmd
 
 

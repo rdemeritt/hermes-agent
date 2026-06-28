@@ -227,9 +227,11 @@ def _build_spawn_command(agent) -> list[str]:
     **un-bypassable by config**:
 
     * If ``acp_host`` is set → ALWAYS route through ``build_remote_command``.
-    * If ``acp_host`` is NOT set but ``acp_command`` looks like a raw ``ssh``
-      invocation → REFUSE (it would reach Popen without the remote ``env -u``
-      scrub). The operator must set ``acp_host`` instead.
+    * ``acp_host`` must NOT start with ``-`` (F1): an option-shaped host like
+      ``-oProxyCommand=…`` is an ssh argument-injection / local-exec vector.
+    * If ``acp_host`` is NOT set but the local adapter argv contains an ``ssh``
+      token (F3 — incl. wrapped forms like ``env ssh …``) → REFUSE (it would
+      reach Popen without the remote ``env -u`` scrub). Use ``acp_host`` instead.
     """
     host = (getattr(agent, "acp_host", None) or "").strip() or None
     allow_api_key = bool(getattr(agent, "acp_allow_api_key", False))
@@ -241,6 +243,14 @@ def _build_spawn_command(agent) -> list[str]:
         set_env["CLAUDE_CODE_EXECUTABLE"] = str(claude_exe)
 
     if host:
+        if host.startswith("-"):
+            # F1: an option-shaped host would be parsed by ssh as an option
+            # (e.g. -oProxyCommand=<cmd> → local exec). Refuse outright;
+            # build_remote_command also emits "--" before the host as backstop.
+            raise RuntimeError(
+                f"acp_host must not start with '-' (got {host!r}); an "
+                "option-shaped host is an ssh argument-injection vector."
+            )
         # REMOTE: scrub runs on the far side; config cannot bypass it.
         return build_remote_command(
             host,
@@ -250,15 +260,16 @@ def _build_spawn_command(agent) -> list[str]:
             set_env=set_env or None,
         )
 
-    # LOCAL path. Guard: a hand-set ssh-like command must NOT reach Popen
-    # directly — that would skip the remote env -u scrub and silently flip
-    # billing. Require acp_host so build_remote_command is used.
+    # LOCAL path. Guard: an ssh token anywhere in the adapter argv must NOT reach
+    # Popen directly — that would skip the remote env -u scrub and silently flip
+    # billing. Covers `acp_command="ssh …"` AND wrapped forms (`env ssh …`).
     command = getattr(agent, "acp_command", None)
-    if command and _looks_like_ssh(command):
+    if any(_looks_like_ssh(tok) for tok in adapter_argv):
         raise RuntimeError(
-            "acp_command looks like a raw 'ssh' invocation. Set acp_host instead "
-            "so the billing env-scrub (build_remote_command / remote `env -u`) is "
-            "applied — refusing to spawn a remote adapter that bypasses the scrub."
+            "the local adapter command contains an 'ssh' invocation. Set acp_host "
+            "instead so the billing env-scrub (build_remote_command / remote "
+            "`env -u`) is applied — refusing to spawn a remote adapter that "
+            "bypasses the scrub."
         )
     if not command:
         raise RuntimeError(
