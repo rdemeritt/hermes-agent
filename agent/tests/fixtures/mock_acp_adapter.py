@@ -74,15 +74,37 @@ def _log(msg: str) -> None:
 
 
 class MockAgent:
-    def __init__(self, mode: str, corrupt: bool, bigline: int = 0, flood: int = 0):
+    def __init__(
+        self,
+        mode: str,
+        corrupt: bool,
+        bigline: int = 0,
+        flood: int = 0,
+        pidfile: str = "",
+    ):
         self.mode = mode
         self.corrupt = corrupt
         self.bigline = bigline
         self.flood = flood
+        self.pidfile = pidfile
+        self._child = None
         self._out = sys.stdout
         # Deferred state for the in-flight prompt turn.
         self._prompt_id = None
         self._perm_request_id = None
+
+    def _spawn_child(self) -> None:
+        """Spawn a long-lived grandchild in this process group so the F7 reap
+        test can prove close() group-kills the whole subtree, not just us."""
+        if not self.pidfile:
+            return
+        import subprocess
+
+        self._child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)"]
+        )
+        with open(self.pidfile, "w", encoding="utf-8") as fh:
+            fh.write(str(self._child.pid))
 
     # ---- wire ----------------------------------------------------------------
     def _write(self, obj: dict) -> None:
@@ -104,6 +126,7 @@ class MockAgent:
 
     # ---- main loop -----------------------------------------------------------
     def run(self) -> int:
+        self._spawn_child()
         for raw in sys.stdin:
             line = raw.strip()
             if not line:
@@ -306,9 +329,14 @@ def main() -> int:
     ap.add_argument("--corrupt", action="store_true")
     ap.add_argument("--bigline", type=int, default=0)
     ap.add_argument("--flood", type=int, default=0)
+    ap.add_argument("--pidfile", default="")
     args = ap.parse_args()
     return MockAgent(
-        mode=args.mode, corrupt=args.corrupt, bigline=args.bigline, flood=args.flood
+        mode=args.mode,
+        corrupt=args.corrupt,
+        bigline=args.bigline,
+        flood=args.flood,
+        pidfile=args.pidfile,
     ).run()
 
 

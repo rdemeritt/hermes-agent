@@ -54,6 +54,7 @@ import json
 import logging
 import os
 import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -158,6 +159,8 @@ def build_remote_command(
     *,
     allow_api_key: bool = False,
     ssh_opts: Optional[list[str]] = None,
+    remote_prefix: str = "",
+    set_env: Optional[dict[str, str]] = None,
 ) -> list[str]:
     """Build an ``ssh`` spawn command that scrubs billing env vars REMOTELY.
 
@@ -166,17 +169,33 @@ def build_remote_command(
     the scrub must run on the far side. This emits::
 
         ssh -T -o LogLevel=ERROR <host> \\
-            env -u ANTHROPIC_API_KEY -u ... -- <shlex-quoted adapter argv>
+            <remote_prefix> exec env [NAME=val ...] -u ANTHROPIC_API_KEY -u ... \\
+                -- <shlex-quoted adapter argv>
 
     The API-key ``-u`` entries are omitted only when ``allow_api_key=True``; the
     gateway/routing + base-url vars are always stripped. ``-T`` (no TTY) and
     ``LogLevel=ERROR`` keep SSH chatter/MOTD off the protocol stdout.
+
+    F7 (remote reap): we use ``exec`` so the adapter BECOMES the ssh foreground
+    process (fds 0/1/2 = the ssh channel). When the local ssh client is
+    group-killed (``ACPClient.close`` → ``killpg``), the channel closes, the
+    remote adapter hits stdin-EOF / SIGPIPE and exits. We deliberately do NOT
+    wrap in ``setsid`` — that would detach the adapter into its own session and
+    make it MORE likely to survive a channel close. Whether ``npx``/``node``/
+    ``claude`` grandchildren also exit (vs. orphan) must be confirmed live; an
+    explicit remote ``pkill`` fallback is the Phase-B residual.
 
     Args:
         host: SSH destination (e.g. ``"hammer"`` or ``"user@host"``).
         adapter_argv: the adapter command + args to run remotely.
         allow_api_key: keep the API-key vars on the remote side.
         ssh_opts: extra ssh options inserted before the host.
+        remote_prefix: raw, UNQUOTED shell run on the remote BEFORE the adapter
+            (e.g. ``'export PATH="$HOME/.nvm/.../bin:$PATH";'`` for PATH setup).
+            Caller-controlled — do not pass untrusted input.
+        set_env: env vars to SET on the remote adapter (e.g.
+            ``{"CLAUDE_CODE_EXECUTABLE": "/usr/local/bin/claude"}``). Set vars are
+            applied alongside the ``-u`` unsets.
 
     Returns:
         A ``list[str]`` ready to hand to :class:`ACPClient`.
@@ -191,11 +210,16 @@ def build_remote_command(
         to_unset.append(name)
 
     env_parts: list[str] = ["env"]
+    for key, value in (set_env or {}).items():
+        env_parts.append(f"{key}={value}")
     for name in to_unset:
         env_parts += ["-u", name]
     env_parts += ["--"] + adapter_argv
-    # Quote the whole remote command as a single argument for the remote shell.
-    remote_cmd = " ".join(shlex.quote(part) for part in env_parts)
+
+    # ``exec`` replaces the remote shell so the adapter is the ssh foreground
+    # process (no lingering wrapper) — see the F7 note above.
+    quoted = " ".join(shlex.quote(part) for part in (["exec"] + env_parts))
+    remote_cmd = f"{remote_prefix} {quoted}".strip() if remote_prefix else quoted
 
     cmd: list[str] = ["ssh", "-T", "-o", "LogLevel=ERROR"]
     if ssh_opts:
@@ -287,6 +311,7 @@ class ACPClient:
         self.command = list(command)
         self._on_update = on_update
         self._permission_handler = permission_handler
+        self._pgid: Optional[int] = None  # F7: child process-group for reaping
         self._spawn_cwd = cwd
         self._env_base = env_base
         self._allow_api_key = allow_api_key
@@ -336,6 +361,10 @@ class ACPClient:
                 errors="replace",
                 cwd=self._spawn_cwd,
                 env=env,
+                # F7: own session/process-group so close() can group-reap the
+                # whole subtree (ssh/npx/node/claude or python/grandchildren)
+                # instead of orphaning children. POSIX only.
+                start_new_session=(os.name == "posix"),
             )
         except FileNotFoundError as exc:
             raise ACPError(
@@ -345,6 +374,12 @@ class ACPClient:
         if self.proc.stdin is None or self.proc.stdout is None:
             self.close()
             raise ACPError("ACP agent process did not expose stdin/stdout pipes.")
+
+        if os.name == "posix":
+            try:
+                self._pgid = os.getpgid(self.proc.pid)
+            except Exception:
+                self._pgid = None
 
         self._reader = threading.Thread(
             target=self._read_loop, name="acp-reader", daemon=True
@@ -358,8 +393,18 @@ class ACPClient:
         return self
 
     def close(self) -> None:
-        """Terminate the subprocess and stop the reader. Idempotent."""
+        """Terminate the subprocess (and its process group) and stop the reader.
+
+        F7: we kill the whole process GROUP, not just the direct child, so an
+        ``ssh``/``npx``/``node``/``claude`` (or ``python`` test) subtree does not
+        orphan. For the REMOTE topology the killed group is the local ``ssh``
+        client; the adapter is wrapped in remote ``setsid`` (see
+        :func:`build_remote_command`) but signal propagation across ``ssh -T`` is
+        unreliable — the REMOTE reap must be confirmed live (Phase B).
+        Idempotent.
+        """
         proc = self.proc
+        pgid = self._pgid
         with self._cv:
             self._stopped = True
             self._cv.notify_all()
@@ -372,21 +417,35 @@ class ACPClient:
                 except Exception:
                     pass
             if proc.poll() is None:
-                # TODO(sprint-004): remote process-tree reaping. terminate() only
-                # signals the local `ssh`/`npx` parent; an orphaned remote
-                # `claude` can survive. Send session/cancel first and/or use a
-                # process group / remote pkill so the far-side tree is reaped.
+                self._signal_group(pgid, signal.SIGTERM)
                 proc.terminate()
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
+                    self._signal_group(pgid, signal.SIGKILL)
                     proc.kill()
                     try:
                         proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         pass
+            else:
+                # Child already exited; still sweep the group for stragglers.
+                self._signal_group(pgid, signal.SIGTERM)
         finally:
             self.proc = None
+            self._pgid = None
+
+    @staticmethod
+    def _signal_group(pgid: Optional[int], sig: int) -> None:
+        """Best-effort signal an entire process group (F7, POSIX only)."""
+        if pgid is None or os.name != "posix":
+            return
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        except Exception:
+            logger.debug("killpg(%s, %s) failed", pgid, sig, exc_info=True)
 
     def __enter__(self) -> "ACPClient":
         return self.start()
@@ -597,6 +656,14 @@ class ACPClient:
         inner.start()
         inner.join(self._permission_timeout)
 
+        # TODO(sprint-003 residual, F3): true cancellation. The handler runs in a
+        # daemon thread joined with a bounded timeout; on expiry we fail closed
+        # (cancelled) and ABANDON the thread — Python cannot kill it, so a wedged
+        # human-approver bridge leaks one daemon thread until process exit. The
+        # clean fix is a cancellable async handoff (the approver returns an
+        # awaitable we can cancel), which needs the approval bridge to go async —
+        # deferred to avoid a deep loop refactor (ADR-002 §5 guardrail). The
+        # security property (fail-closed, never hangs the turn) holds today.
         if inner.is_alive():
             # F3: fail-closed on timeout. The handler thread is abandoned
             # (daemon) and we cancel the request so the agent is not left waiting.

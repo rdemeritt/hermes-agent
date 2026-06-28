@@ -258,6 +258,13 @@ class ACPClaudeSession:
 
     def close(self) -> None:
         client = self._client
+        # F7: send session/cancel FIRST so the agent stops its turn cleanly,
+        # then close the transport (which group-reaps the local subtree).
+        if client is not None:
+            try:
+                client.cancel()
+            except Exception:
+                logger.debug("acp session/cancel on close raised", exc_info=True)
         self._client = None
         self.session_id = None
         if client is not None:

@@ -1825,6 +1825,110 @@ def _model_flow_copilot_acp(config, current_model=""):
 
     print(f"Default model set to: {selected} (via {pconfig.name})")
 
+
+def build_anthropic_acp_model_config(
+    *,
+    model: str = "claude",
+    host: str = "",
+    adapter_version: str = "0.52.0",
+    claude_code_executable: str = "",
+    remote_prefix: str = "",
+    permission_policy: str = "prompt",
+    allow_api_key: bool = False,
+) -> dict:
+    """Pure, testable builder for the ``model.*`` block of the native
+    ACP-Claude runtime (ADR-002). No I/O — round-trips through config.yaml.
+
+    Sets ``provider: anthropic-acp`` + ``acp_runtime: acp_claude`` (the resolver
+    opt-in, ``runtime_provider._maybe_apply_acp_claude_runtime``) and the
+    ``acp_*`` spawn fields consumed by ``agent_init`` /
+    ``agent.acp_runtime._build_spawn_command``.
+    """
+    return {
+        "provider": "anthropic-acp",
+        "base_url": "acp://claude",
+        "api_mode": "acp_claude",
+        "acp_runtime": "acp_claude",
+        "acp_host": host or "",
+        "acp_adapter_version": adapter_version or "0.52.0",
+        "acp_claude_code_executable": claude_code_executable or "",
+        "acp_remote_prefix": remote_prefix or "",
+        "acp_permission_policy": permission_policy or "prompt",
+        "acp_allow_api_key": bool(allow_api_key),
+        "default": model,
+    }
+
+
+def _model_flow_anthropic_acp(config, current_model=""):
+    """Native ACP-Claude runtime setup (ADR-002): clone of the copilot-acp flow.
+
+    Prompts for SSH host, adapter version pin, CLAUDE_CODE_EXECUTABLE, remote
+    shell prefix, permission policy, and the OAuth-default / api-key opt-in, then
+    persists the ``model.*`` block to ``~/.hermes/config.yaml``. OAuth is the
+    default — the spawned ``claude`` CLI holds its own session; no key is written
+    unless the api-key opt-in is enabled (Phase B / live).
+    """
+    from hermes_cli.auth import (
+        PROVIDER_REGISTRY,
+        _save_model_choice,
+        deactivate_provider,
+    )
+    from hermes_cli.config import load_config, save_config
+
+    del config
+    provider_id = "anthropic-acp"
+    pconfig = PROVIDER_REGISTRY[provider_id]
+
+    print("  Native ACP-Claude runtime: Hermes drives the")
+    print("  @agentclientprotocol/claude-agent-acp adapter (which spawns the")
+    print("  native `claude` CLI) over stdio — locally or remotely over SSH.")
+    print("  Auth = the `claude` CLI's own OAuth session (subscription); a stray")
+    print("  ANTHROPIC_API_KEY is scrubbed unless you opt in below.")
+    print()
+
+    def _ask(prompt: str, default: str) -> str:
+        try:
+            val = input(f"  {prompt} [{default}]: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            return default
+        return val or default
+
+    host = _ask("SSH host (blank = local adapter)", "")
+    adapter_version = _ask("Adapter version pin", "0.52.0")
+    claude_exe = _ask("CLAUDE_CODE_EXECUTABLE (blank = adapter default)", "")
+    remote_prefix = _ask("Remote shell prefix for PATH (blank = none)", "")
+    permission_policy = _ask("Permission policy (prompt/allow/deny)", "prompt")
+    allow_api_key = _ask("Allow API-key billing instead of OAuth? (y/N)", "N").lower() in {
+        "y",
+        "yes",
+    }
+    selected = current_model or _ask("Model name", "claude")
+
+    _save_model_choice(selected)
+    cfg = load_config()
+    model = cfg.get("model")
+    if not isinstance(model, dict):
+        model = {"default": model} if model else {}
+        cfg["model"] = model
+    clear_model_endpoint_credentials(model, clear_api_mode=False)
+    model.update(
+        build_anthropic_acp_model_config(
+            model=selected,
+            host=host,
+            adapter_version=adapter_version,
+            claude_code_executable=claude_exe,
+            remote_prefix=remote_prefix,
+            permission_policy=permission_policy,
+            allow_api_key=allow_api_key,
+        )
+    )
+    save_config(cfg)
+    deactivate_provider()
+
+    where = f"remote {host}" if host else "local adapter"
+    print(f"Default model set to: {selected} (via {pconfig.name}, {where})")
+
+
 def _model_flow_kimi(config, current_model=""):
     """Kimi / Moonshot model selection with automatic endpoint routing.
 

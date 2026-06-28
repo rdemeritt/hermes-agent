@@ -17,7 +17,10 @@ wiring (ADR-002 §2).
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, List
+
+from agent.acp_client import DEFAULT_ADAPTER_VERSION, build_remote_command
 
 logger = logging.getLogger("agent.acp_runtime")
 
@@ -191,26 +194,77 @@ def _record_acp_claude_usage(agent, turn) -> Dict[str, Any]:
     }
 
 
+def _looks_like_ssh(command: str) -> bool:
+    """True if ``command`` is (or starts with) a raw ``ssh`` invocation."""
+    text = (command or "").strip()
+    if not text:
+        return False
+    first = text.split()[0]
+    base = os.path.basename(first).lower()
+    return base in {"ssh", "ssh.exe"}
+
+
+def _build_adapter_argv(agent) -> list[str]:
+    """The argv that launches the ACP adapter ON THE TARGET (local or remote).
+
+    Either an explicit ``acp_command`` (+ ``acp_args``), or the pinned default
+    ``npx -y @agentclientprotocol/claude-agent-acp@<version>``.
+    """
+    command = getattr(agent, "acp_command", None)
+    if command:
+        return [command] + list(getattr(agent, "acp_args", None) or [])
+    version = getattr(agent, "acp_adapter_version", None) or DEFAULT_ADAPTER_VERSION
+    return ["npx", "-y", f"@agentclientprotocol/claude-agent-acp@{version}"]
+
+
 def _build_spawn_command(agent) -> list[str]:
     """Resolve the adapter spawn command from the agent's ACP config.
 
-    Sprint 002 = LOCAL adapter (``acp_command`` + ``acp_args``, already plumbed
-    through ``agent_init``). Sprint 003 wraps this with
-    ``acp_client.build_remote_command(host, argv, ...)`` for the SSH topology —
-    a command-list swap only, no driver change.
+    Security (Sprint 003): the billing env-scrub differs by topology —
+    :func:`build_child_env` covers the LOCAL child, but SSH does not forward
+    ``ANTHROPIC_*`` so a REMOTE adapter must be scrubbed on the far side via
+    :func:`build_remote_command` (``env -u …``). To make the scrub
+    **un-bypassable by config**:
+
+    * If ``acp_host`` is set → ALWAYS route through ``build_remote_command``.
+    * If ``acp_host`` is NOT set but ``acp_command`` looks like a raw ``ssh``
+      invocation → REFUSE (it would reach Popen without the remote ``env -u``
+      scrub). The operator must set ``acp_host`` instead.
     """
+    host = (getattr(agent, "acp_host", None) or "").strip() or None
+    allow_api_key = bool(getattr(agent, "acp_allow_api_key", False))
+    adapter_argv = _build_adapter_argv(agent)
+
+    set_env: dict[str, str] = {}
+    claude_exe = getattr(agent, "acp_claude_code_executable", None)
+    if claude_exe:
+        set_env["CLAUDE_CODE_EXECUTABLE"] = str(claude_exe)
+
+    if host:
+        # REMOTE: scrub runs on the far side; config cannot bypass it.
+        return build_remote_command(
+            host,
+            adapter_argv,
+            allow_api_key=allow_api_key,
+            remote_prefix=getattr(agent, "acp_remote_prefix", "") or "",
+            set_env=set_env or None,
+        )
+
+    # LOCAL path. Guard: a hand-set ssh-like command must NOT reach Popen
+    # directly — that would skip the remote env -u scrub and silently flip
+    # billing. Require acp_host so build_remote_command is used.
     command = getattr(agent, "acp_command", None)
+    if command and _looks_like_ssh(command):
+        raise RuntimeError(
+            "acp_command looks like a raw 'ssh' invocation. Set acp_host instead "
+            "so the billing env-scrub (build_remote_command / remote `env -u`) is "
+            "applied — refusing to spawn a remote adapter that bypasses the scrub."
+        )
     if not command:
         raise RuntimeError(
-            "acp_claude runtime requires agent.acp_command (adapter spawn command)."
+            "acp_claude runtime requires acp_host (remote) or acp_command (local)."
         )
-    # TODO(sprint-003): route REMOTE spawns through
-    # acp_client.build_remote_command(host, argv, allow_api_key=...) so the
-    # billing env-scrub runs on the far side, AND add a runtime guard rejecting
-    # a hand-set acp_command="ssh ..." that would bypass the scrub
-    # (build_child_env only covers the LOCAL process). Local-only for now;
-    # confirm with the live hammer run.
-    return [command] + list(getattr(agent, "acp_args", None) or [])
+    return adapter_argv
 
 
 def run_acp_claude_turn(

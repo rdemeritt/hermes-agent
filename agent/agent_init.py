@@ -171,6 +171,11 @@ def init_agent(
     api_mode: str = None,
     acp_command: str = None,
     acp_args: list[str] | None = None,
+    acp_host: str = None,
+    acp_remote_prefix: str = None,
+    acp_claude_code_executable: str = None,
+    acp_adapter_version: str = None,
+    acp_allow_api_key: bool = False,
     command: str = None,
     args: list[str] | None = None,
     model: str = "",
@@ -326,6 +331,14 @@ def init_agent(
     agent.provider = provider_name or ""
     agent.acp_command = acp_command or command
     agent.acp_args = list(acp_args or args or [])
+    # ACP-Claude runtime (ADR-002 / Sprint 003): remote-spawn + adapter config.
+    # Consumed by agent.acp_runtime._build_spawn_command (which enforces the
+    # remote env-scrub via build_remote_command when acp_host is set).
+    agent.acp_host = acp_host
+    agent.acp_remote_prefix = acp_remote_prefix
+    agent.acp_claude_code_executable = acp_claude_code_executable
+    agent.acp_adapter_version = acp_adapter_version
+    agent.acp_allow_api_key = bool(acp_allow_api_key)
     if api_mode in {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse", "codex_app_server", "acp_claude"}:
         agent.api_mode = api_mode
     elif agent.provider == "openai-codex":
