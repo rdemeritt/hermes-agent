@@ -609,6 +609,19 @@ def run_conversation(
             should_review_memory=_should_review_memory,
         )
 
+    # Native ACP-Claude runtime (ADR-002): hand the turn to a Claude-over-ACP
+    # session. Claude does its own I/O on the host; Hermes observes the
+    # session/update stream and gates tools via session/request_permission.
+    # See agent/acp_runtime.py + agent/acp_session.py.
+    if agent.api_mode == "acp_claude":
+        return agent._run_acp_claude_turn(
+            user_message=user_message,
+            original_user_message=original_user_message,
+            messages=messages,
+            effective_task_id=effective_task_id,
+            should_review_memory=_should_review_memory,
+        )
+
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
         # Reset per-turn checkpoint dedup so each iteration can take one snapshot
         agent._checkpoint_mgr.new_turn()

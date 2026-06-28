@@ -91,6 +91,7 @@ MINIMAX_OAUTH_REFRESH_SKEW_SECONDS = 60
 DEFAULT_QWEN_BASE_URL = "https://portal.qwen.ai/v1"
 DEFAULT_GITHUB_MODELS_BASE_URL = "https://api.githubcopilot.com"
 DEFAULT_COPILOT_ACP_BASE_URL = "acp://copilot"
+DEFAULT_ANTHROPIC_ACP_BASE_URL = "acp://claude"
 DEFAULT_OLLAMA_CLOUD_BASE_URL = "https://ollama.com/v1"
 STEPFUN_STEP_PLAN_INTL_BASE_URL = "https://api.stepfun.ai/step_plan/v1"
 STEPFUN_STEP_PLAN_CN_BASE_URL = "https://api.stepfun.com/step_plan/v1"
@@ -224,6 +225,18 @@ PROVIDER_REGISTRY: Dict[str, ProviderConfig] = {
         auth_type="external_process",
         inference_base_url=DEFAULT_COPILOT_ACP_BASE_URL,
         base_url_env_var="COPILOT_ACP_BASE_URL",
+    ),
+    # Native ACP-Claude runtime (ADR-002): Hermes drives the
+    # @agentclientprotocol/claude-agent-acp adapter (which spawns the native
+    # `claude` CLI) over stdio, local or remote-SSH. external_process =
+    # credentials live in the spawned `claude` CLI's own OAuth session, never a
+    # Hermes-held key (API key is opt-in via acp_client.build_remote_command).
+    "anthropic-acp": ProviderConfig(
+        id="anthropic-acp",
+        name="Anthropic Claude (ACP)",
+        auth_type="external_process",
+        inference_base_url=DEFAULT_ANTHROPIC_ACP_BASE_URL,
+        base_url_env_var="ANTHROPIC_ACP_BASE_URL",
     ),
     "gemini": ProviderConfig(
         id="gemini",

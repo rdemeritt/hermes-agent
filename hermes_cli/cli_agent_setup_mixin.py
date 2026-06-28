@@ -81,6 +81,12 @@ class CLIAgentSetupMixin:
         resolved_api_mode = runtime.get("api_mode", self.api_mode)
         resolved_acp_command = runtime.get("command")
         resolved_acp_args = list(runtime.get("args") or [])
+        # Native ACP-Claude runtime (ADR-002) remote-spawn config.
+        resolved_acp_host = runtime.get("acp_host")
+        resolved_acp_remote_prefix = runtime.get("acp_remote_prefix")
+        resolved_acp_claude_code_executable = runtime.get("acp_claude_code_executable")
+        resolved_acp_adapter_version = runtime.get("acp_adapter_version")
+        resolved_acp_allow_api_key = bool(runtime.get("acp_allow_api_key", False))
         resolved_credential_pool = runtime.get("credential_pool")
         # A callable api_key is a bearer-token provider (Azure Foundry
         # Entra ID — ``azure_identity_adapter.build_token_provider``).
@@ -117,11 +123,22 @@ class CLIAgentSetupMixin:
             or resolved_api_mode != self.api_mode
             or resolved_acp_command != self.acp_command
             or resolved_acp_args != self.acp_args
+            or resolved_acp_host != getattr(self, "acp_host", None)
+            or resolved_acp_remote_prefix != getattr(self, "acp_remote_prefix", None)
+            or resolved_acp_claude_code_executable
+            != getattr(self, "acp_claude_code_executable", None)
+            or resolved_acp_adapter_version != getattr(self, "acp_adapter_version", None)
+            or resolved_acp_allow_api_key != getattr(self, "acp_allow_api_key", False)
         )
         self.provider = resolved_provider
         self.api_mode = resolved_api_mode
         self.acp_command = resolved_acp_command
         self.acp_args = resolved_acp_args
+        self.acp_host = resolved_acp_host
+        self.acp_remote_prefix = resolved_acp_remote_prefix
+        self.acp_claude_code_executable = resolved_acp_claude_code_executable
+        self.acp_adapter_version = resolved_acp_adapter_version
+        self.acp_allow_api_key = resolved_acp_allow_api_key
         self._credential_pool = resolved_credential_pool
         self._provider_source = runtime.get("source")
         self.api_key = api_key
@@ -188,6 +205,13 @@ class CLIAgentSetupMixin:
             "api_mode": self.api_mode,
             "command": self.acp_command,
             "args": list(self.acp_args or []),
+            "acp_host": getattr(self, "acp_host", None),
+            "acp_remote_prefix": getattr(self, "acp_remote_prefix", None),
+            "acp_claude_code_executable": getattr(
+                self, "acp_claude_code_executable", None
+            ),
+            "acp_adapter_version": getattr(self, "acp_adapter_version", None),
+            "acp_allow_api_key": getattr(self, "acp_allow_api_key", False),
             "credential_pool": getattr(self, "_credential_pool", None),
         }
         route = {
@@ -337,6 +361,13 @@ class CLIAgentSetupMixin:
                 "api_mode": self.api_mode,
                 "command": self.acp_command,
                 "args": list(self.acp_args or []),
+                "acp_host": getattr(self, "acp_host", None),
+                "acp_remote_prefix": getattr(self, "acp_remote_prefix", None),
+                "acp_claude_code_executable": getattr(
+                    self, "acp_claude_code_executable", None
+                ),
+                "acp_adapter_version": getattr(self, "acp_adapter_version", None),
+                "acp_allow_api_key": getattr(self, "acp_allow_api_key", False),
                 "credential_pool": getattr(self, "_credential_pool", None),
             }
             effective_model = model_override or self.model
@@ -348,6 +379,11 @@ class CLIAgentSetupMixin:
                 api_mode=runtime.get("api_mode"),
                 acp_command=runtime.get("command"),
                 acp_args=runtime.get("args"),
+                acp_host=runtime.get("acp_host"),
+                acp_remote_prefix=runtime.get("acp_remote_prefix"),
+                acp_claude_code_executable=runtime.get("acp_claude_code_executable"),
+                acp_adapter_version=runtime.get("acp_adapter_version"),
+                acp_allow_api_key=runtime.get("acp_allow_api_key", False),
                 credential_pool=runtime.get("credential_pool"),
                 max_tokens=self.max_tokens,
                 max_iterations=self.max_turns,

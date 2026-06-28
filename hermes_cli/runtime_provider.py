@@ -263,6 +263,10 @@ _VALID_API_MODES = {
     # `model.openai_runtime == "codex_app_server"` AND provider in
     # {"openai", "openai-codex"}. Default is unchanged.
     "codex_app_server",
+    # Native ACP-Claude runtime (ADR-002): hand the entire turn to a
+    # claude-agent-acp adapter over stdio (local or remote-SSH). Gated on
+    # provider "anthropic-acp" + `model.acp_runtime == "acp_claude"`.
+    "acp_claude",
 }
 
 
@@ -298,6 +302,28 @@ def _maybe_apply_codex_app_server_runtime(
     runtime = str(model_cfg.get("openai_runtime") or "").strip().lower()
     if runtime == "codex_app_server":
         return "codex_app_server"
+    return api_mode
+
+
+def _maybe_apply_acp_claude_runtime(
+    *,
+    provider: str,
+    api_mode: str,
+    model_cfg: Optional[Dict[str, Any]],
+) -> str:
+    """Native ACP-Claude runtime opt-in (ADR-002): rewrite api_mode →
+    "acp_claude" for the ``anthropic-acp`` provider when the user enabled it via
+    ``model.acp_runtime: acp_claude`` in config.yaml.
+
+    No-op when the key is unset/"auto"/empty or the provider is not
+    ``anthropic-acp``. Returns the (possibly-rewritten) api_mode."""
+    if not model_cfg:
+        return api_mode
+    if provider != "anthropic-acp":
+        return api_mode
+    runtime = str(model_cfg.get("acp_runtime") or "").strip().lower()
+    if runtime == "acp_claude":
+        return "acp_claude"
     return api_mode
 
 
@@ -421,6 +447,11 @@ def _resolve_runtime_from_pool_entry(
     # Optional opt-in: route OpenAI/Codex turns through `codex app-server`.
     # Inert when `model.openai_runtime` is unset or "auto".
     api_mode = _maybe_apply_codex_app_server_runtime(
+        provider=provider, api_mode=api_mode, model_cfg=model_cfg
+    )
+    # Native ACP-Claude runtime opt-in (ADR-002). Inert unless provider is
+    # anthropic-acp AND model.acp_runtime == "acp_claude".
+    api_mode = _maybe_apply_acp_claude_runtime(
         provider=provider, api_mode=api_mode, model_cfg=model_cfg
     )
 
@@ -1648,6 +1679,29 @@ def resolve_runtime_provider(
             "command": creds.get("command", ""),
             "args": list(creds.get("args") or []),
             "source": creds.get("source", "process"),
+            "requested_provider": requested_provider,
+        }
+
+    if provider == "anthropic-acp":
+        # Native ACP-Claude runtime (ADR-002). Unlike copilot-acp, the adapter
+        # is NOT a local binary resolved from env — the driver builds the spawn
+        # command from the acp_* config (local npx adapter, or remote ssh via
+        # acp_client.build_remote_command). So we read the spawn config straight
+        # from model_cfg (written by the _model_flow_anthropic_acp wizard) and do
+        # NOT call the copilot-specific external_process credential resolver.
+        return {
+            "provider": "anthropic-acp",
+            "api_mode": "acp_claude",
+            "base_url": "acp://claude",
+            "api_key": "",
+            "acp_host": str(model_cfg.get("acp_host") or ""),
+            "acp_remote_prefix": str(model_cfg.get("acp_remote_prefix") or ""),
+            "acp_claude_code_executable": str(
+                model_cfg.get("acp_claude_code_executable") or ""
+            ),
+            "acp_adapter_version": str(model_cfg.get("acp_adapter_version") or ""),
+            "acp_allow_api_key": bool(model_cfg.get("acp_allow_api_key", False)),
+            "source": "config",
             "requested_provider": requested_provider,
         }
 

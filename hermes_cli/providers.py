@@ -94,6 +94,15 @@ HERMES_OVERLAYS: Dict[str, HermesOverlay] = {
         base_url_override="acp://copilot",
         base_url_env_var="COPILOT_ACP_BASE_URL",
     ),
+    # Native ACP-Claude runtime (ADR-002). Mirrors copilot-acp; the runtime is
+    # selected via api_mode "acp_claude"
+    # (runtime_provider._maybe_apply_acp_claude_runtime).
+    "anthropic-acp": HermesOverlay(
+        transport="codex_responses",
+        auth_type="external_process",
+        base_url_override="acp://claude",
+        base_url_env_var="ANTHROPIC_ACP_BASE_URL",
+    ),
     "github-copilot": HermesOverlay(
         transport="openai_chat",
         extra_env_vars=("COPILOT_GITHUB_TOKEN", "GH_TOKEN"),
