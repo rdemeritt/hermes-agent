@@ -74,10 +74,11 @@ def _log(msg: str) -> None:
 
 
 class MockAgent:
-    def __init__(self, mode: str, corrupt: bool, bigline: int = 0):
+    def __init__(self, mode: str, corrupt: bool, bigline: int = 0, flood: int = 0):
         self.mode = mode
         self.corrupt = corrupt
         self.bigline = bigline
+        self.flood = flood
         self._out = sys.stdout
         # Deferred state for the in-flight prompt turn.
         self._prompt_id = None
@@ -163,6 +164,36 @@ class MockAgent:
         if self.bigline > 0:
             # Oversized line with no early newline -> exercises bounded-read.
             self._write_raw("x" * self.bigline)
+
+        if self.mode == "dup":
+            # R2: two tool_calls with the SAME id, then one update for that id.
+            self._session_update({"sessionUpdate": "agent_message_chunk",
+                                  "content": {"type": "text", "text": "dup test"}})
+            for _ in range(2):
+                self._session_update({
+                    "sessionUpdate": "tool_call", "toolCallId": "dup-1",
+                    "title": "edit a", "kind": "edit", "status": "pending",
+                    "rawInput": {"path": "a.txt"},
+                })
+            self._session_update({
+                "sessionUpdate": "tool_call_update", "toolCallId": "dup-1",
+                "status": "completed", "title": "edit a",
+                "content": [{"type": "content", "content": {"type": "text", "text": "done a"}}],
+            })
+            self._complete_prompt(stop_reason="end_turn", tool_executed=True)
+            return
+
+        if self.mode == "flood":
+            # R1: stream many tool_calls (not permission-gated) to exhaust memory.
+            self._session_update({"sessionUpdate": "agent_message_chunk",
+                                  "content": {"type": "text", "text": "flooding"}})
+            for i in range(self.flood or 100):
+                self._session_update({
+                    "sessionUpdate": "tool_call", "toolCallId": f"flood-{i}",
+                    "title": f"t{i}", "kind": "edit", "status": "pending",
+                })
+            self._complete_prompt(stop_reason="end_turn", tool_executed=False)
+            return
 
         self._session_update(
             {
@@ -269,13 +300,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Mock ACP agent for client tests")
     ap.add_argument(
         "--mode",
-        choices=["permission", "cancel", "env"],
+        choices=["permission", "cancel", "env", "dup", "flood"],
         default="permission",
     )
     ap.add_argument("--corrupt", action="store_true")
     ap.add_argument("--bigline", type=int, default=0)
+    ap.add_argument("--flood", type=int, default=0)
     args = ap.parse_args()
-    return MockAgent(mode=args.mode, corrupt=args.corrupt, bigline=args.bigline).run()
+    return MockAgent(
+        mode=args.mode, corrupt=args.corrupt, bigline=args.bigline, flood=args.flood
+    ).run()
 
 
 if __name__ == "__main__":

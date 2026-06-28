@@ -204,6 +204,12 @@ def _build_spawn_command(agent) -> list[str]:
         raise RuntimeError(
             "acp_claude runtime requires agent.acp_command (adapter spawn command)."
         )
+    # TODO(sprint-003): route REMOTE spawns through
+    # acp_client.build_remote_command(host, argv, allow_api_key=...) so the
+    # billing env-scrub runs on the far side, AND add a runtime guard rejecting
+    # a hand-set acp_command="ssh ..." that would bypass the scrub
+    # (build_child_env only covers the LOCAL process). Local-only for now;
+    # confirm with the live hammer run.
     return [command] + list(getattr(agent, "acp_args", None) or [])
 
 

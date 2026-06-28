@@ -19,7 +19,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from agent.acp_runtime import run_acp_claude_turn  # noqa: E402
-from agent.acp_session import ACPClaudeSession, TurnResult  # noqa: E402
+from agent.acp_session import (  # noqa: E402
+    ACPClaudeSession,
+    TurnResult,
+    _content_text,
+)
 
 _FIX = Path(__file__).resolve().parent / "fixtures"
 MOCK_ADAPTER = str(_FIX / "mock_acp_adapter.py")
@@ -103,8 +107,8 @@ def test_projector_cancel_sets_interrupted():
     assert result.interrupted is True
 
 
-def test_permission_handler_maps_always_to_allow_always():
-    # The bridge maps approval choice "always"/"session" → an allow_always option.
+def test_permission_handler_choice_mapping():
+    # The bridge maps approval choices to ACP option kinds.
     sess = ACPClaudeSession(command=_spawn("permission"), cwd="/tmp/work")
     options = [
         {"optionId": "allow-once", "kind": "allow_once"},
@@ -112,9 +116,24 @@ def test_permission_handler_maps_always_to_allow_always():
         {"optionId": "reject-once", "kind": "reject_once"},
     ]
     assert sess._map_choice_to_option("always", options) == "allow-always"
+    assert sess._map_choice_to_option("session", options) == "allow-always"
     assert sess._map_choice_to_option("once", options) == "allow-once"
     assert sess._map_choice_to_option("deny", options) == "reject-once"
     assert sess._map_choice_to_option(None, options) == "reject-once"
+
+
+def test_once_does_not_escalate_to_allow_always():
+    # R4: a one-time approval must NOT widen to allow_always when allow_once is
+    # not offered — fail closed to reject instead of silently escalating.
+    sess = ACPClaudeSession(command=_spawn("permission"), cwd="/tmp/work")
+    no_once = [
+        {"optionId": "allow-always", "kind": "allow_always"},
+        {"optionId": "reject-once", "kind": "reject_once"},
+    ]
+    assert sess._map_choice_to_option("once", no_once) == "reject-once"
+    # neither allow_once nor reject offered → cancel (None)
+    only_always = [{"optionId": "x", "kind": "allow_always"}]
+    assert sess._map_choice_to_option("once", only_always) is None
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +330,72 @@ def test_runtime_env_scrub_allow_api_key_keeps_key():
     echo = _session_env_echo(allow_api_key=True)
     assert echo["ANTHROPIC_API_KEY"] == "sk-runtime-secret"
     assert echo["CLAUDE_CODE_USE_BEDROCK"] is None  # gateway flag still stripped
+
+
+# ---------------------------------------------------------------------------
+# Security hardening (re-review): R1 DoS cap, R2 duplicate id, R3 recursion
+# ---------------------------------------------------------------------------
+def _all_tool_call_ids(messages: list) -> list[str]:
+    ids: list[str] = []
+    for m in messages:
+        for tc in m.get("tool_calls", []) or []:
+            ids.append(tc["id"])
+    return ids
+
+
+def _all_tool_result_ids(messages: list) -> list[str]:
+    return [m["tool_call_id"] for m in messages if m.get("role") == "tool"]
+
+
+def test_duplicate_tool_call_id_stays_splice_valid():
+    # R2: the adapter emits two tool_calls with the SAME id; the transcript must
+    # stay splice-valid — every assistant tool_calls.id has a matching tool msg.
+    sess = ACPClaudeSession(command=_spawn("dup"), cwd="/tmp/work")
+    try:
+        result = sess.run_turn(user_input="edit a")
+    finally:
+        sess.close()
+
+    call_ids = _all_tool_call_ids(result.projected_messages)
+    result_ids = _all_tool_result_ids(result.projected_messages)
+    assert len(call_ids) == 2  # two tool_calls were emitted
+    assert len(set(call_ids)) == 2  # …but the duplicate id was made unique
+    # every emitted tool_calls id has exactly one matching tool result
+    assert sorted(call_ids) == sorted(result_ids)
+    for cid in call_ids:
+        assert result_ids.count(cid) == 1
+
+
+def test_runaway_adapter_flood_is_bounded_and_retires():
+    # R1: an adapter that streams unbounded tool_calls is capped + retired.
+    cmd = [sys.executable, MOCK_ADAPTER, "--mode", "flood", "--flood", "500"]
+    sess = ACPClaudeSession(command=cmd, cwd="/tmp/work", max_turn_messages=10)
+    try:
+        result = sess.run_turn(user_input="go wild")
+    finally:
+        sess.close()
+
+    # Accumulation stopped near the cap (≈ cap assistant tool_calls + their
+    # finalize-paired tool results + final text), bounded by the cap — NOT the
+    # 500 the adapter tried to stream.
+    assert len(result.projected_messages) <= 2 * 10 + 5
+    # every assistant tool_calls id still has a matching tool result (parity)
+    assert sorted(_all_tool_call_ids(result.projected_messages)) == sorted(
+        _all_tool_result_ids(result.projected_messages)
+    )
+    assert result.should_retire is True
+    assert result.error == "acp turn exceeded accumulation caps"
+
+
+def test_content_text_depth_bounded_no_recursionerror():
+    # R3: deeply nested content must not blow the stack.
+    nested: dict = {"text": "deep"}
+    for _ in range(5000):
+        nested = {"content": nested}
+    # returns "" (depth-bounded) instead of raising RecursionError
+    assert _content_text(nested) == ""
+    # a shallow nesting within the bound still resolves
+    assert _content_text({"content": {"content": {"text": "ok"}}}) == "ok"
 
 
 if __name__ == "__main__":

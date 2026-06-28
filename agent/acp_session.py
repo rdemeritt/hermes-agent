@@ -75,15 +75,28 @@ class _TurnAccumulator:
     thought_parts: list[str] = field(default_factory=list)
     messages: list[dict] = field(default_factory=list)
     pending_tools: dict[str, str] = field(default_factory=dict)  # toolCallId -> title
+    used_tool_ids: set = field(default_factory=set)  # R2: every emitted id, for dedup
     tool_iterations: int = 0
+    total_text_bytes: int = 0  # R1: projected text accumulated this turn
+    overflowed: bool = False  # R1: accumulation cap breached -> retire
     usage_last: Optional[dict[str, Any]] = None
     model_context_window: Optional[int] = None
 
 
+# Bounds for content extraction (R3): a hostile/buggy adapter must not be able
+# to drive _content_text into a RecursionError or unbounded string growth.
+_MAX_CONTENT_DEPTH = 16
+_MAX_CONTENT_CHARS = 1_000_000  # per content block
+
+
 # ---- helpers ----------------------------------------------------------------
-def _content_text(content: Any) -> str:
-    """Extract text from an ACP content block (dict / list / str)."""
-    if content is None:
+def _content_text(content: Any, _depth: int = 0) -> str:
+    """Extract text from an ACP content block (dict / list / str).
+
+    Depth- and size-bounded (R3) so deeply nested or huge content cannot
+    overflow the stack or balloon memory.
+    """
+    if _depth > _MAX_CONTENT_DEPTH or content is None:
         return ""
     if isinstance(content, str):
         return content
@@ -92,10 +105,20 @@ def _content_text(content: Any) -> str:
             return content["text"]
         inner = content.get("content")
         if isinstance(inner, (dict, list, str)):
-            return _content_text(inner)
+            return _content_text(inner, _depth + 1)
         return ""
     if isinstance(content, list):
-        return "".join(_content_text(item) for item in content)
+        parts: list[str] = []
+        total = 0
+        for item in content:
+            piece = _content_text(item, _depth + 1)
+            if not piece:
+                continue
+            parts.append(piece)
+            total += len(piece)
+            if total >= _MAX_CONTENT_CHARS:
+                break
+        return "".join(parts)
     return ""
 
 
@@ -182,6 +205,8 @@ class ACPClaudeSession:
         env_base: Optional[dict[str, str]] = None,
         turn_timeout: float = 600.0,
         permission_timeout: float = 120.0,
+        max_turn_messages: int = 2000,
+        max_turn_text_bytes: int = 8 * 1024 * 1024,
     ) -> None:
         self._command = list(command)
         self._cwd = cwd
@@ -191,6 +216,12 @@ class ACPClaudeSession:
         self._env_base = env_base
         self._turn_timeout = turn_timeout
         self._permission_timeout = permission_timeout
+        # R1: per-turn accumulation caps. The ACP turn branch bypasses the
+        # conversation loop's max_iterations/iteration_budget, so a runaway or
+        # hostile adapter could stream unbounded (non-permission-gated)
+        # notifications. On breach we stop accumulating, cancel, and retire.
+        self._max_turn_messages = max_turn_messages
+        self._max_turn_text_bytes = max_turn_text_bytes
 
         self._client: Optional[ACPClient] = None
         self.session_id: Optional[str] = None
@@ -288,7 +319,7 @@ class ACPClaudeSession:
             final_text = "".join(acc.final_text_parts).strip()
             if final_text:
                 acc.messages.append({"role": "assistant", "content": final_text})
-            return TurnResult(
+            result = TurnResult(
                 final_text=final_text,
                 projected_messages=acc.messages,
                 tool_iterations=acc.tool_iterations,
@@ -296,33 +327,62 @@ class ACPClaudeSession:
                 model_context_window=acc.model_context_window,
                 session_id=self.session_id,
             )
+            if acc.overflowed:
+                # R1: retire the session and surface the breach as a turn error.
+                result.should_retire = True
+                result.error = "acp turn exceeded accumulation caps"
+            return result
 
     # ---- projector (reader thread) ----------------------------------------
     def _on_update(self, update: dict) -> None:
         kind = update.get("sessionUpdate") or update.get("type")
         event_to_emit: Optional[str] = None
+        cancel_for_overflow = False
         with self._lock:
             acc = self._cur
-            if acc is None:
+            # R1: once the cap is breached we drop further updates so memory
+            # stays bounded even while the adapter keeps streaming.
+            if acc is None or acc.overflowed:
                 return
             if kind == "agent_message_chunk":
                 text = _content_text(update.get("content"))
                 if text:
                     acc.final_text_parts.append(text)
+                    acc.total_text_bytes += len(text)
             elif kind == "agent_thought_chunk":
                 text = _content_text(update.get("content"))
                 if text:
                     acc.thought_parts.append(text)
+                    acc.total_text_bytes += len(text)
             elif kind == "tool_call":
                 self._begin_tool_call(acc, update)
                 event_to_emit = "tool_call"
             elif kind == "tool_call_update":
-                self._close_tool_call(acc, update)
+                acc.total_text_bytes += self._close_tool_call(acc, update)
             elif kind in ("plan", "diff"):
                 event_to_emit = kind
             elif kind == "usage" or "usage" in update:
                 acc.usage_last = _normalize_usage(update.get("usage") or update)
-        # Fire observational callbacks OUTSIDE the lock.
+            # R1: check caps after mutating; on breach, stop and retire.
+            if (
+                len(acc.messages) > self._max_turn_messages
+                or acc.total_text_bytes > self._max_turn_text_bytes
+            ):
+                acc.overflowed = True
+                cancel_for_overflow = True
+        # Fire callbacks / cancel OUTSIDE the lock.
+        if cancel_for_overflow:
+            logger.warning(
+                "acp-claude turn exceeded accumulation caps "
+                "(messages=%d, text_bytes>%d) -> cancelling + retiring session",
+                self._max_turn_messages,
+                self._max_turn_text_bytes,
+            )
+            try:
+                self.request_interrupt()
+            except Exception:
+                logger.debug("overflow cancel raised", exc_info=True)
+            return
         if event_to_emit is not None and self._on_event is not None:
             try:
                 self._on_event(event_to_emit, update)
@@ -331,7 +391,19 @@ class ACPClaudeSession:
 
     @staticmethod
     def _begin_tool_call(acc: _TurnAccumulator, update: dict) -> None:
-        tcid = str(update.get("toolCallId") or f"acp_tool_{len(acc.messages) + 1}")
+        raw_id = str(update.get("toolCallId") or "")
+        # R2: every emitted tool_calls.id MUST get a matching tool result. A
+        # missing id, or a duplicate/already-seen id, would orphan an assistant
+        # tool_calls entry (no matching tool message) and corrupt the splice /
+        # 400 the next upstream call. Mint a unique synthetic id in that case.
+        tcid = raw_id
+        if not tcid or tcid in acc.used_tool_ids:
+            base = raw_id or "acp_tool"
+            tcid = f"{base}#{len(acc.used_tool_ids) + 1}"
+            while tcid in acc.used_tool_ids:
+                tcid += "_"
+        acc.used_tool_ids.add(tcid)
+
         name = str(update.get("kind") or "tool")
         title = str(update.get("title") or name)
         raw = update.get("rawInput")
@@ -355,19 +427,24 @@ class ACPClaudeSession:
         acc.pending_tools[tcid] = title
 
     @staticmethod
-    def _close_tool_call(acc: _TurnAccumulator, update: dict) -> None:
+    def _close_tool_call(acc: _TurnAccumulator, update: dict) -> int:
+        """Close a pending tool_call; returns the result-content byte count."""
         tcid = str(update.get("toolCallId") or "")
         status = str(update.get("status") or "")
         if status not in ("completed", "failed"):
-            return
+            return 0
+        # Match the most recent still-pending entry for this id (duplicate-id
+        # begins were remapped to synthetic ids, so the real id matches the
+        # first/original pending entry).
         if tcid not in acc.pending_tools:
-            return
+            return 0
         content = _content_text(update.get("content")) or status or "ok"
         acc.messages.append(
             {"role": "tool", "tool_call_id": tcid, "content": content}
         )
         acc.pending_tools.pop(tcid, None)
         acc.tool_iterations += 1
+        return len(content)
 
     # ---- permission bridge -------------------------------------------------
     def _permission_handler(self, tool_call: dict, options: list) -> Optional[str]:
@@ -401,12 +478,19 @@ class ACPClaudeSession:
     def _map_choice_to_option(choice: Any, options: list) -> Optional[str]:
         normalized = choice.strip().lower() if isinstance(choice, str) else ""
         if normalized == "once":
+            # R4: a one-time approval must NEVER widen to allow_always. If the
+            # adapter doesn't offer allow_once, fail closed to reject rather than
+            # silently escalating to a broader/persistent grant.
             return _option_id_by_kind(options, "allow_once") or _option_id_by_kind(
-                options, "allow"
+                options, "reject"
             )
         if normalized in ("session", "always"):
-            return _option_id_by_kind(options, "allow_always") or _option_id_by_kind(
-                options, "allow"
+            # Prefer allow_always; may narrow to allow_once (less permissive —
+            # safe); otherwise fail closed to reject.
+            return (
+                _option_id_by_kind(options, "allow_always")
+                or _option_id_by_kind(options, "allow_once")
+                or _option_id_by_kind(options, "reject")
             )
         # deny / unknown / None → reject (or cancel if no reject offered)
         return _option_id_by_kind(options, "reject")
