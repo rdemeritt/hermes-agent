@@ -1586,6 +1586,15 @@ class CLICommandsMixin:
                     api_mode=turn_route["runtime"].get("api_mode"),
                     acp_command=turn_route["runtime"].get("command"),
                     acp_args=turn_route["runtime"].get("args"),
+                    acp_host=turn_route["runtime"].get("acp_host"),
+                    acp_remote_prefix=turn_route["runtime"].get("acp_remote_prefix"),
+                    acp_claude_code_executable=turn_route["runtime"].get(
+                        "acp_claude_code_executable"
+                    ),
+                    acp_adapter_version=turn_route["runtime"].get("acp_adapter_version"),
+                    acp_allow_api_key=turn_route["runtime"].get(
+                        "acp_allow_api_key", False
+                    ),
                     max_tokens=turn_route["runtime"].get("max_tokens"),
                     max_iterations=self.max_turns,
                     enabled_toolsets=self.enabled_toolsets,

@@ -204,5 +204,128 @@ def test_f7_close_group_reaps_child_subtree(tmp_path):
     assert not _pid_alive(child_pid), "grandchild orphaned — group reap failed"
 
 
+# ---------------------------------------------------------------------------
+# Regression: POSIX `env` argument ordering (Phase B billing-critical bug)
+# ---------------------------------------------------------------------------
+def _env_tokens(remote_cmd: str) -> list[str]:
+    import shlex
+
+    toks = shlex.split(remote_cmd)
+    return toks[toks.index("env") + 1:] if "env" in toks else []
+
+
+def _bsd_env_would_fail(env_tokens: list[str]) -> bool:
+    """Emulate BSD/macOS ``env`` parsing: ``-…`` OPTIONS, then ``NAME=VALUE``
+    OPERANDS, then the utility (after which everything is the utility's args).
+    An option appearing AFTER a ``NAME=VALUE`` operand is treated by env as the
+    utility — so the intended ``-u`` unset is SILENTLY SKIPPED (the Phase B bug).
+    Returns True if that mis-ordering is present (utility args, which may legally
+    start with ``-``, are NOT flagged because we stop at the utility boundary).
+    """
+    seen_assignment = False
+    i = 0
+    while i < len(env_tokens):
+        t = env_tokens[i]
+        if t == "-u":
+            if seen_assignment:
+                return True
+            i += 2  # consume -u NAME
+            continue
+        if t.startswith("-") and t != "-":
+            if seen_assignment:
+                return True
+            i += 1
+            continue
+        if "=" in t:
+            seen_assignment = True
+            i += 1
+            continue
+        return False  # first bare token = the utility; args follow, stop here
+    return False
+
+
+def test_remote_env_ordering_is_bsd_safe():
+    cmd = build_remote_command(
+        "h", ["npx", "-y", "adapter@1"],
+        set_env={"CLAUDE_CODE_EXECUTABLE": "/x/claude"},
+    )
+    toks = _env_tokens(cmd[-1])
+    # BSD/macOS env has no "--" separator
+    assert "--" not in toks
+    # all -u options precede any KEY=VALUE operand
+    last_u = max((i for i, t in enumerate(toks) if t == "-u"), default=-1)
+    first_assign = next(
+        (i for i, t in enumerate(toks) if "=" in t and not t.startswith("-")),
+        len(toks),
+    )
+    assert last_u < first_assign
+    # the emulator agrees this would launch cleanly on BSD/macOS
+    assert _bsd_env_would_fail(toks) is False
+    # and the scrub is actually present
+    joined = " ".join(toks)
+    assert "-u ANTHROPIC_API_KEY" in joined
+    assert "CLAUDE_CODE_EXECUTABLE=/x/claude" in joined
+
+
+def test_bsd_env_emulator_catches_the_old_ordering():
+    # PROOF the regression fails on the pre-fix layout:
+    #   env CLAUDE_CODE_EXECUTABLE=/x -u ANTHROPIC_API_KEY -- npx   (GNU-only)
+    old = ["CLAUDE_CODE_EXECUTABLE=/x", "-u", "ANTHROPIC_API_KEY", "--", "npx"]
+    assert _bsd_env_would_fail(old) is True
+    # the shipped fix passes
+    new = ["-u", "ANTHROPIC_API_KEY", "CLAUDE_CODE_EXECUTABLE=/x", "npx"]
+    assert _bsd_env_would_fail(new) is False
+
+
+# ---------------------------------------------------------------------------
+# Item 3 — CLI config chain (config.yaml → runtime dict → init_agent)
+# ---------------------------------------------------------------------------
+def test_init_agent_accepts_acp_remote_params():
+    # The cli mixins pass acp_host=/acp_remote_prefix=/… kwargs to init_agent;
+    # assert those param names exist (guards against a wiring typo).
+    import inspect
+
+    from agent.agent_init import init_agent
+
+    params = set(inspect.signature(init_agent).parameters)
+    for name in (
+        "acp_host",
+        "acp_remote_prefix",
+        "acp_claude_code_executable",
+        "acp_adapter_version",
+        "acp_allow_api_key",
+    ):
+        assert name in params, f"init_agent missing param {name}"
+
+
+def test_runtime_provider_emits_acp_fields_for_anthropic_acp(monkeypatch):
+    import hermes_cli.runtime_provider as rp
+
+    model_cfg = {
+        "provider": "anthropic-acp",
+        "acp_host": "hammer",
+        "acp_remote_prefix": "export PATH=/x:$PATH;",
+        "acp_claude_code_executable": "/usr/local/bin/claude",
+        "acp_adapter_version": "0.52.0",
+        "acp_allow_api_key": False,
+        "default": "claude",
+    }
+    monkeypatch.setattr(rp, "_get_model_config", lambda *a, **k: model_cfg)
+    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "anthropic-acp")
+    monkeypatch.setattr(
+        rp, "resolve_requested_provider", lambda *a, **k: "anthropic-acp"
+    )
+
+    result = rp.resolve_runtime_provider(requested="anthropic-acp")
+    assert result["provider"] == "anthropic-acp"
+    assert result["api_mode"] == "acp_claude"
+    assert result["base_url"] == "acp://claude"
+    assert result["acp_host"] == "hammer"
+    assert result["acp_remote_prefix"] == "export PATH=/x:$PATH;"
+    assert result["acp_claude_code_executable"] == "/usr/local/bin/claude"
+    assert result["acp_adapter_version"] == "0.52.0"
+    assert result["acp_allow_api_key"] is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

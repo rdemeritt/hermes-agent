@@ -169,12 +169,20 @@ def build_remote_command(
     the scrub must run on the far side. This emits::
 
         ssh -T -o LogLevel=ERROR <host> \\
-            <remote_prefix> exec env [NAME=val ...] -u ANTHROPIC_API_KEY -u ... \\
-                -- <shlex-quoted adapter argv>
+            <remote_prefix> exec env -u ANTHROPIC_API_KEY -u ... \\
+                [NAME=val ...] <shlex-quoted adapter argv>
 
     The API-key ``-u`` entries are omitted only when ``allow_api_key=True``; the
     gateway/routing + base-url vars are always stripped. ``-T`` (no TTY) and
     ``LogLevel=ERROR`` keep SSH chatter/MOTD off the protocol stdout.
+
+    POSIX ``env`` ordering (billing-critical): all ``-u NAME`` *options* MUST
+    precede any ``NAME=VALUE`` *operands*, and BSD/macOS ``env`` does NOT accept
+    a ``--`` separator. We therefore emit ``env -u … NAME=VALUE … adapter`` with
+    no ``--``. The earlier ``env NAME=VALUE -u NAME -- adapter`` form launched
+    fine on GNU but FAILED on BSD/macOS (``-u`` after an operand is treated as
+    the utility), which would have silently skipped the scrub — see
+    ``test_acp_runtime_remote.py`` regression coverage.
 
     F7 (remote reap): we use ``exec`` so the adapter BECOMES the ssh foreground
     process (fds 0/1/2 = the ssh channel). When the local ssh client is
@@ -209,12 +217,15 @@ def build_remote_command(
             continue
         to_unset.append(name)
 
+    # POSIX env ordering (billing-critical): -u OPTIONS first, then NAME=VALUE
+    # OPERANDS, then the utility. No "--" (unsupported by BSD/macOS env). See the
+    # docstring + the dedicated regression test.
     env_parts: list[str] = ["env"]
-    for key, value in (set_env or {}).items():
-        env_parts.append(f"{key}={value}")
     for name in to_unset:
         env_parts += ["-u", name]
-    env_parts += ["--"] + adapter_argv
+    for key, value in (set_env or {}).items():
+        env_parts.append(f"{key}={value}")
+    env_parts += adapter_argv
 
     # ``exec`` replaces the remote shell so the adapter is the ssh foreground
     # process (no lingering wrapper) — see the F7 note above.

@@ -1682,6 +1682,29 @@ def resolve_runtime_provider(
             "requested_provider": requested_provider,
         }
 
+    if provider == "anthropic-acp":
+        # Native ACP-Claude runtime (ADR-002). Unlike copilot-acp, the adapter
+        # is NOT a local binary resolved from env — the driver builds the spawn
+        # command from the acp_* config (local npx adapter, or remote ssh via
+        # acp_client.build_remote_command). So we read the spawn config straight
+        # from model_cfg (written by the _model_flow_anthropic_acp wizard) and do
+        # NOT call the copilot-specific external_process credential resolver.
+        return {
+            "provider": "anthropic-acp",
+            "api_mode": "acp_claude",
+            "base_url": "acp://claude",
+            "api_key": "",
+            "acp_host": str(model_cfg.get("acp_host") or ""),
+            "acp_remote_prefix": str(model_cfg.get("acp_remote_prefix") or ""),
+            "acp_claude_code_executable": str(
+                model_cfg.get("acp_claude_code_executable") or ""
+            ),
+            "acp_adapter_version": str(model_cfg.get("acp_adapter_version") or ""),
+            "acp_allow_api_key": bool(model_cfg.get("acp_allow_api_key", False)),
+            "source": "config",
+            "requested_provider": requested_provider,
+        }
+
     # Anthropic (native Messages API)
     if provider == "anthropic":
         # Allow base URL override from config.yaml model.base_url, but only
