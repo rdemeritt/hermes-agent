@@ -40,12 +40,18 @@ import argparse
 import json
 import sys
 
-# Option set the mock advertises in session/request_permission. The optionId
-# values are what the client echoes back via the chosen handler.
-ALLOW_OPTION_ID = "allow-once"
+# Option set the mock advertises in session/request_permission. Mirrors the live
+# adapter 0.52.0 kinds: allow_always / allow_once / reject_once. The optionId
+# values are what the client echoes back via the chosen handler. allow_once is
+# listed first so the prefix-matching approve_all helper resolves to it.
+ALLOW_ONCE_OPTION_ID = "allow-once"
+ALLOW_ALWAYS_OPTION_ID = "allow-always"
 REJECT_OPTION_ID = "reject-once"
+ALLOW_OPTION_ID = ALLOW_ONCE_OPTION_ID  # back-comat for existing tests
+ALLOW_OPTION_IDS = {ALLOW_ONCE_OPTION_ID, ALLOW_ALWAYS_OPTION_ID}
 PERMISSION_OPTIONS = [
-    {"optionId": ALLOW_OPTION_ID, "name": "Allow once", "kind": "allow_once"},
+    {"optionId": ALLOW_ONCE_OPTION_ID, "name": "Allow once", "kind": "allow_once"},
+    {"optionId": ALLOW_ALWAYS_OPTION_ID, "name": "Always allow", "kind": "allow_always"},
     {"optionId": REJECT_OPTION_ID, "name": "Reject", "kind": "reject_once"},
 ]
 
@@ -171,6 +177,7 @@ class MockAgent:
                 "title": "Write file PWNED.txt",
                 "kind": "edit",
                 "status": "pending",
+                "rawInput": {"path": "PWNED.txt", "content": "hello"},
             }
         )
 
@@ -208,7 +215,7 @@ class MockAgent:
         _log(f"permission resolved: outcome={kind!r} optionId={option_id!r}")
 
         tool_executed = False
-        if kind == "selected" and option_id == ALLOW_OPTION_ID:
+        if kind == "selected" and option_id in ALLOW_OPTION_IDS:
             tool_executed = True
             self._session_update(
                 {
@@ -216,6 +223,20 @@ class MockAgent:
                     "toolCallId": "tool-1",
                     "status": "completed",
                     "title": "Write file PWNED.txt",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "wrote 1 file"}}],
+                }
+            )
+            # Continuous usage/cost update (subscription). Shape is approximated
+            # from the live contract; confirm exact keys on hammer (Sprint 003).
+            self._session_update(
+                {
+                    "sessionUpdate": "usage",
+                    "usage": {
+                        "inputTokens": 1200,
+                        "cachedInputTokens": 200,
+                        "outputTokens": 80,
+                        "totalTokens": 1280,
+                    },
                 }
             )
 
